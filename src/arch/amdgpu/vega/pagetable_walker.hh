@@ -47,7 +47,7 @@
 namespace gem5
 {
 
-class AMDGPUVM;
+class AMDGPUDevice;
 class ThreadContext;
 
 namespace VegaISA
@@ -116,16 +116,18 @@ class Walker : public ClockedObject
                     this, walker, state);
         }
 
-        void initState(BaseMMU::Mode _mode, Addr baseAddr, Addr vaddr,
+        void initState(BaseMMU::Mode _mode, uint16_t vmid, Addr vaddr,
                        bool is_functional = false);
         void startWalk();
-        Fault startFunctional(Addr base, Addr vaddr, PageTableEntry &pte,
-                              unsigned &logBytes);
+        Fault startFunctional(Addr vaddr);
 
         bool isRetrying();
         void retry();
-        std::string name() const { return walker->name(); }
-        Walker* getWalker() const { return walker; }
+        std::string
+        name() const
+        {
+            return walker->name();
+        }
 
       private:
         Fault stepWalk();
@@ -154,20 +156,19 @@ class Walker : public ClockedObject
 
   public:
     // Kick off the state machine.
-    void startTiming(PacketPtr pkt, Addr base, Addr vaddr, BaseMMU::Mode mode);
-    Fault startFunctional(Addr base, Addr vaddr, PageTableEntry &pte,
-                          unsigned &logBytes, BaseMMU::Mode mode);
-    Fault startFunctional(Addr base, Addr &addr, unsigned &logBytes,
-                          BaseMMU::Mode mode, bool &isSystem);
+    void startTiming(PacketPtr pkt, uint16_t vmid,
+                     BaseMMU::Mode mode = BaseMMU::Read);
+    VegaTlbEntry startFunctional(uint16_t vmid, Addr vaddr,
+                                 BaseMMU::Mode mode = BaseMMU::Read);
 
     Port &getPort(const std::string &if_name,
                   PortID idx=InvalidPortID) override;
 
-    Addr getBaseAddr() const { return baseAddr; }
-    void setBaseAddr(Addr ta) { baseAddr = ta; }
-
-    void setDevRequestor(RequestorID mid) { deviceRequestorId = mid; }
-    RequestorID getDevRequestor() const { return deviceRequestorId; }
+    void
+    setGPUDevice(AMDGPUDevice *device)
+    {
+        gpuDevice = device;
+    }
 
     void invalidatePWC();
 
@@ -177,14 +178,13 @@ class Walker : public ClockedObject
     GpuTLB *tlb;
     RequestorID requestorId;
 
-    // Base address set by MAP_PROCESS packet
-    Addr baseAddr;
-    RequestorID deviceRequestorId;
+    AMDGPUDevice *gpuDevice = nullptr;
 
     // Functions for dealing with packets.
     void recvTimingResp(PacketPtr pkt);
     void recvReqRetry();
     bool sendTiming(WalkerState * sendingState, PacketPtr pkt);
+    bool readSharedPte(PacketPtr pkt) const;
 
     void walkerResponse(WalkerState *state, VegaTlbEntry& entry,
                         PacketPtr pkt);
@@ -192,15 +192,7 @@ class Walker : public ClockedObject
     // System pointer for functional accesses
     System *system;
 
-    // Cosim: pointer to GPU VM for shared VRAM page table reads
-    AMDGPUVM *gpuVM = nullptr;
-
   public:
-    void
-    setGpuVM(AMDGPUVM *vm)
-    {
-        gpuVM = vm;
-    }
     void setTLB(GpuTLB * _tlb)
     {
         assert(tlb == nullptr); // only set it once
@@ -208,15 +200,16 @@ class Walker : public ClockedObject
     }
 
     Walker(const VegaPagetableWalkerParams &p)
-      : ClockedObject(p),
-        pwc(name()+".pwc", p.page_walk_cache_entries,
-            p.page_walk_cache_entries, p.pwc_replacement_policy,
-            p.pwc_indexing_policy),
-        port(name() + ".port", this),
-        funcState(this, nullptr, true),
-        enable_pwc(p.enable_pwc), tlb(nullptr),
-        requestorId(p.system->getRequestorId(this)),
-        deviceRequestorId(999), system(p.system)
+        : ClockedObject(p),
+          pwc(name() + ".pwc", p.page_walk_cache_entries,
+              p.page_walk_cache_entries, p.pwc_replacement_policy,
+              p.pwc_indexing_policy),
+          port(name() + ".port", this),
+          funcState(this, nullptr, true),
+          enable_pwc(p.enable_pwc),
+          tlb(nullptr),
+          requestorId(p.system->getRequestorId(this)),
+          system(p.system)
     {
         DPRINTF(GPUPTWalker, "Walker::Walker %p\n", this);
     }

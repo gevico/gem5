@@ -113,6 +113,7 @@ GpuTLB::GpuTLB(const VegaGPUTLBParams &p)
     // gpuDevice should be non-null in full system only and is set by GpuTLB
     // params from the config file.
     if (gpuDevice) {
+        walker->setGPUDevice(gpuDevice);
         gpuDevice->getVM().registerTLB(this);
     }
 }
@@ -314,13 +315,6 @@ GpuTLB::tlbLookup(const RequestPtr &req, bool update_stats)
     return entry;
 }
 
-Walker*
-GpuTLB::getWalker()
-{
-    return walker;
-}
-
-
 void
 GpuTLB::serialize(CheckpointOut &cp) const
 {
@@ -376,8 +370,7 @@ GpuTLB::issueTLBLookup(PacketPtr pkt)
         // Put the entry in SenderState
         lookup_outcome = TLB_HIT;
         if (pkt->req->hasNoAddr()) {
-            sender_state->tlbEntry =
-                new VegaTlbEntry(1 /* VMID */, 0, 0, 0, 0);
+            sender_state->tlbEntry = new VegaTlbEntry(UserVmid, 0, 0, 0, 0);
             // set false because we shouldn't go to
             // host memory for a memtime request
             pkt->req->setSystemReq(false);
@@ -465,9 +458,6 @@ GpuTLB::walkerResponse(VegaTlbEntry& entry, PacketPtr pkt)
     Addr virt_page_addr = roundDown(pkt->req->getVaddr(),
                                     VegaISA::PageBytes);
 
-    Addr page_addr = entry.pte.ppn << VegaISA::PageShift;
-    Addr paddr = page_addr + (entry.vaddr & mask(entry.logBytes));
-    pkt->req->setPaddr(paddr);
     pkt->req->setSystemReq(entry.pte.s);
 
     GpuTranslationState *sender_state =
@@ -545,8 +535,7 @@ GpuTLB::handleTranslationReturn(Addr virt_page_addr,
             local_entry->paddr);
 
     pagingProtectionChecks(pkt, local_entry, mode);
-    int page_size = local_entry->size();
-    Addr paddr = local_entry->paddr + (vaddr & (page_size - 1));
+    Addr paddr = local_entry->translate(vaddr);
     DPRINTF(GPUTLB, "Translated %#x -> %#x.\n", vaddr, paddr);
 
     // Since this packet will be sent through the cpu side port, it must be
@@ -648,12 +637,7 @@ GpuTLB::translationReturn(Addr virtPageAddr, tlbOutcome outcome,
         DPRINTF(GPUTLB, "Doing a page walk for address %#x\n",
                 virtPageAddr);
 
-        Addr base = gpuDevice->getVM().getPageTableBase(1);
-        Addr vaddr = pkt->req->getVaddr();
-        walker->setDevRequestor(gpuDevice->vramRequestorId());
-
-        // Do page table walk
-        walker->startTiming(pkt, base, vaddr, BaseMMU::Mode::Read);
+        walker->startTiming(pkt, UserVmid);
     } else if (outcome == MISS_RETURN) {
         /** we add an extra cycle in the return path of the translation
          * requests in between the various TLB levels.
@@ -788,10 +772,10 @@ GpuTLB::handleFuncTranslationReturn(PacketPtr pkt, tlbOutcome tlb_outcome)
     if (!sender_state->isPrefetch && sender_state->tlbEntry)
         pagingProtectionChecks(pkt, local_entry, mode);
 
-    int page_size = local_entry->size();
-    Addr paddr = local_entry->paddr + (vaddr & (page_size - 1));
+    Addr paddr = local_entry->translate(vaddr);
     DPRINTF(GPUTLB, "Translated %#x -> %#x.\n", vaddr, paddr);
 
+    pkt->req->setSystemReq(local_entry->pte.s);
     pkt->req->setPaddr(paddr);
 
     if (local_entry->uncacheable())
@@ -845,58 +829,8 @@ GpuTLB::CpuSidePort::recvFunctional(PacketPtr pkt)
                 tlb->pageAlign(virt_page_addr);
             assert(alignedVaddr == virt_page_addr);
 
-            unsigned logBytes;
-            PageTableEntry pte;
-
-            // Initialize walker state for VMID
-            Addr base = tlb->gpuDevice->getVM().getPageTableBase(1);
-            tlb->walker->setDevRequestor(tlb->gpuDevice->vramRequestorId());
-
-            // Do page table walk
-            Fault fault = tlb->walker->startFunctional(base, vaddr, pte,
-                                                       logBytes,
-                                                       BaseMMU::Mode::Read);
-            if (fault != NoFault) {
-                fatal("Translation fault in TLB at %d!", __LINE__);
-            }
-
-            // PPN is already shifted by fragment so we only shift by native
-            // page size. Fragment is still used via logBytes to select lower
-            // bits from vaddr.
-            Addr page_addr = pte.ppn << PageShift;
-            Addr paddr = page_addr + (vaddr & mask(logBytes));
-            Addr alignedPaddr = tlb->pageAlign(paddr);
-            pkt->req->setPaddr(paddr);
-            pkt->req->setSystemReq(pte.s);
-
-            if (!sender_state->isPrefetch) {
-                assert(paddr);
-
-                DPRINTF(GPUTLB, "Mapping %#x to %#x\n", vaddr, paddr);
-
-                sender_state->tlbEntry =
-                    new VegaTlbEntry(1 /* VMID */, vaddr & (~mask(logBytes)),
-                                 alignedPaddr, logBytes, pte);
-            } else {
-                // If this was a prefetch, then do the normal thing if it
-                // was a successful translation.  Otherwise, send an empty
-                // TLB entry back so that it can be figured out as empty
-                // and handled accordingly.
-                if (paddr) {
-                    DPRINTF(GPUTLB, "Mapping %#x to %#x\n", vaddr, paddr);
-
-                    sender_state->tlbEntry =
-                        new VegaTlbEntry(1 /* VMID */,
-                                     vaddr & (~mask(logBytes)),
-                                     alignedPaddr, logBytes, pte);
-                } else {
-                    DPRINTF(GPUPrefetch, "Prefetch failed %#x\n", vaddr);
-
-                    sender_state->tlbEntry = nullptr;
-
-                    return;
-                }
-            }
+            auto entry = tlb->walker->startFunctional(UserVmid, vaddr);
+            sender_state->tlbEntry = new VegaTlbEntry(entry);
         }
     } else {
         VegaTlbEntry *entry = tlb->lookup(virt_page_addr, update_stats);

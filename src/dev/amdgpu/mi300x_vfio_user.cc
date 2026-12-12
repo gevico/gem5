@@ -102,7 +102,6 @@ MI300XVfioUser::startup()
 
     gpuDevice->getVM().vramShmemPtr = vramBacking.pmem;
     gpuDevice->getVM().vramShmemSize = vramBacking.range.size();
-    gpuDevice->getVM().setupWalkerCosim();
 
     initVfuContext();
 

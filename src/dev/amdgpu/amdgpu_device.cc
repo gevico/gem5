@@ -67,8 +67,6 @@ AMDGPUDevice::AMDGPUDevice(const AMDGPUDeviceParams &p)
       system(p.system),
       gpuId(p.gpu_id)
 {
-    uint64_t vram_size = 0;
-
     // System pointer needs to be explicitly set for device memory since
     // DRAMCtrl uses it to get (1) cache line size and (2) the mem mode.
     // Note this means the cache line size is system wide.
@@ -78,11 +76,12 @@ AMDGPUDevice::AMDGPUDevice(const AMDGPUDeviceParams &p)
         // Add to system's device memory map.
         p.system->addDeviceMemory(gpuMemMgr->getRequestorID(), m);
 
-        vram_size += m->getAddrRange().size();
+        const auto &range = m->getAddrRange();
+        if (!vramSize || range.start() < vramAddrOffset) {
+            vramAddrOffset = range.start();
+        }
+        vramSize += range.size();
     }
-
-    vramSize = vram_size;
-    vramAddrOffset = static_cast<Addr>(gpuId) * vramSize;
 
     if (config().expansionROM) {
         romRange = RangeSize(config().expansionROM, ROM_SIZE);
@@ -171,8 +170,8 @@ AMDGPUDevice::AMDGPUDevice(const AMDGPUDeviceParams &p)
     // Address aperture for device memory. We tell this to the driver and
     // could possibly be anything, but these are the values used by hardware.
     uint64_t mmhubBase = 0x8000ULL << 24;
-    uint64_t mmhubTop = mmhubBase + vram_size;
-    uint64_t mmio_mem_size = vram_size / 0x100000;
+    uint64_t mmhubTop = mmhubBase + vramSize;
+    uint64_t mmio_mem_size = vramSize / 0x100000;
 
     // The driver adds + 1 to MMIO value to reduce the number of bits required
     // to represent max memory size. Subtract one here before writing MMIO.
