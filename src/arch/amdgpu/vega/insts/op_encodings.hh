@@ -1514,7 +1514,7 @@ namespace VegaISA
                 }
 
                 Addr flat_scratch_addr = readFlatScratch(gpuDynInst);
-                VecElemI32 swizzleOffset = soffset.rawData() + offset;
+                const VecElemI32 baseOffset = soffset.rawData() + offset;
 
                 // These are the same as RDNA3. From RDNA3 ISA manual:
                 // In Scratch SS mode (saddr != NULL (0x7f) SVE==0), the
@@ -1536,14 +1536,14 @@ namespace VegaISA
                     // Check offset aligned to payload and saddr+offset is
                     // dword aligned.
                     assert((offset % elemSize) == 0);
-                    assert((swizzleOffset % 4) == 0);
+                    assert((baseOffset % 4) == 0);
                 }
 
                 for (int lane = 0; lane < NumVecElemPerVecReg; ++lane) {
                     if (gpuDynInst->exec_mask[lane]) {
-                        swizzleOffset += instData.SVE ? voffset[lane] : 0;
-                        gpuDynInst->addr.at(lane) = flat_scratch_addr
-                            + swizzleAddr(swizzleOffset, lane);
+                        gpuDynInst->addr.at(lane) =
+                            flat_scratch_addr + baseOffset +
+                            (instData.SVE ? voffset[lane] : 0);
                     }
                 }
             } else {
@@ -1565,8 +1565,8 @@ namespace VegaISA
                         VecElemU32 vgpr_offset =
                             instData.SVE ? voffset[lane] : 0;
 
-                        gpuDynInst->addr.at(lane) = flat_scratch_addr
-                            + swizzleAddr(vgpr_offset+offset, lane);
+                        gpuDynInst->addr.at(lane) =
+                            flat_scratch_addr + vgpr_offset + offset;
                     }
                 }
             }
@@ -1780,17 +1780,6 @@ namespace VegaISA
                     gpuDynInst->addr.at(lane) = addr[lane] + offset;
                 }
             }
-        }
-
-        VecElemI32
-        swizzleAddr(VecElemI32 offset, int tid)
-        {
-            // See: RDNA3 Instruction Set Architecture, Section 11.2:
-            // https://www.amd.com/content/dam/amd/en/documents/
-            //        radeon-tech-docs/instruction-set-architectures/
-            //        rdna3-shader-instruction-set-architecture-feb-2023_0.pdf
-            // Description in Scratch Addressing Equation.
-            return ((offset / 4) * 4 * 64) + (offset % 4) + (tid * 4);
         }
 
         Addr

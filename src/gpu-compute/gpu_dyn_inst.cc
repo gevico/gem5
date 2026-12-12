@@ -931,18 +931,13 @@ GPUDynInst::resolveFlatSegment(const VectorMask &mask)
 
         ComputeUnit *cu = wavefront()->computeUnit;
 
-        if (wavefront()->gfxVersion == GfxVersion::gfx942 ||
-            wavefront()->gfxVersion == GfxVersion::gfx950) {
-            // Architected flat scratch base address is in a dedicated hardware
-            // register.
-            for (int lane = 0; lane < cu->wfSize(); ++lane) {
-                if (mask[lane]) {
-                    // The scratch base is added for other gfx versions,
-                    // otherwise this would simply add the register base.
-                    addr[lane] = addr[lane] - cu->shader->getScratchBase()
-                        + wavefront()->archFlatScratchAddr;
-                }
-            }
+        const auto gfx = wavefront()->gfxVersion;
+        const bool architected =
+            gfx == GfxVersion::gfx942 || gfx == GfxVersion::gfx950;
+        Addr base;
+        uint32_t laneStride = 0;
+        if (architected) {
+            base = wavefront()->archFlatScratchAddr;
         } else {
             // In absolute flat scratch the program needs to place scratch
             // address in SGPRn-3,4.
@@ -952,16 +947,23 @@ GPUDynInst::resolveFlatSegment(const VectorMask &mask)
             uint32_t offset = cu->srf[simdId]->read(physSgprIdx);
             physSgprIdx =
                 cu->registerManager->mapSgpr(wavefront(), numSgprs - 3);
-            uint32_t size = cu->srf[simdId]->read(physSgprIdx);
+            laneStride = cu->srf[simdId]->read(physSgprIdx);
+            base = cu->shader->getHiddenPrivateBase() + offset;
+        }
 
-
-            for (int lane = 0; lane < cu->wfSize(); ++lane) {
-                if (mask[lane]) {
-                    addr[lane] = addr[lane] + lane * size + offset +
-                        cu->shader->getHiddenPrivateBase() -
-                        cu->shader->getScratchBase();
-                }
+        // FLAT accesses to architected scratch share the SCRATCH layout.
+        // Each dword is interleaved across the lanes of the wave.
+        for (int lane = 0; lane < cu->wfSize(); ++lane) {
+            if (!mask[lane]) {
+                continue;
             }
+            Addr offset = addr[lane] - cu->shader->getScratchBase();
+            if (architected || isFlatScratch()) {
+                constexpr auto word = sizeof(uint32_t);
+                offset = (offset / word * cu->wfSize() + lane) * word +
+                         offset % word;
+            }
+            addr[lane] = base + lane * laneStride + offset;
         }
 
         wavefront()->execUnitId = wavefront()->flatLmUnitId;
