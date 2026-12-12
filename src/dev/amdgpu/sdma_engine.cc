@@ -1388,7 +1388,20 @@ SDMAEngine::constFill(SDMAQueue *q, sdmaConstFill *pkt, uint32_t header)
             fill_header.sw);
 
     // Count is number of <size> elements - 1. Size is log2 of byte size.
-    int fill_bytes = (pkt->count + 1) * (1 << fill_header.fillsize);
+    const unsigned fill_bytes = (pkt->count + 1) << fill_header.fillsize;
+
+    // The co-simulated host runs on wall time. Service driver fills of
+    // physical VRAM functionally, leaving user queues on the timing path.
+    if (gpuDevice->getCosimBridge() && q->priv() && cur_vmid == 0 &&
+        isRawVRAMAddress(pkt->addr)) {
+        fatal_if(fill_bytes > gpuDevice->getVRAMSize() - pkt->addr,
+                 "SDMA fill exceeds VRAM at %#x", pkt->addr);
+        gpuDevice->getMemMgr()->functionalFill(
+            gpuDevice->localToGlobalVRAM(pkt->addr), pkt->srcData, fill_bytes);
+        constFillDone(q, pkt, nullptr);
+        return;
+    }
+
     uint8_t *fill_data = new uint8_t[fill_bytes];
 
     memset(fill_data, pkt->srcData, fill_bytes);

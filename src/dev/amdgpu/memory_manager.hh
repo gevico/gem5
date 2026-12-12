@@ -91,6 +91,8 @@ class AMDGPUMemoryManager : public ClockedObject
     AMDGPUMemoryManager(const AMDGPUMemoryManagerParams &p);
     ~AMDGPUMemoryManager() {};
 
+    void functionalFill(Addr addr, uint8_t value, size_t size);
+
     /**
      * Write size amount of data to device memory at addr using flags and
      * callback.
