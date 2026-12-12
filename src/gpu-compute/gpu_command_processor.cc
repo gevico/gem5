@@ -668,63 +668,32 @@ GPUCommandProcessor::updateHsaSignal(Addr signal_handle, uint64_t signal_value,
                                      uint16_t vmid,
                                      HsaSignalCallbackFunction function)
 {
-    // The signal value is aligned 8 bytes from
-    // the actual handle in the runtime
-    Addr value_addr = getHsaSignalValueAddr(signal_handle);
-    Addr mailbox_addr = getHsaSignalMailboxAddr(signal_handle);
-    Addr event_addr = getHsaSignalEventAddr(signal_handle);
-    DPRINTF(GPUCommandProc, "Triggering completion signal: %x!\n", value_addr);
-
-    auto tc = system()->threads[0];
-    ConstVPtr<uint64_t> mailbox_ptr(mailbox_addr, tc);
-    bool mailbox_present = false;
-    Addr signal_slot_addr = 0;
-    bool signal_wakeup = false;
-    uint32_t signal_event = 0;
-
-    // Notifying an event with its mailbox pointer is
-    // not supported in the current implementation. Just use
-    // mailbox pointer to distinguish between interruptible
-    // and default signal. Interruptible signal will have
-    // a valid mailbox pointer.
-    if (*mailbox_ptr != 0) {
-        mailbox_present = true;
-        signal_slot_addr = *mailbox_ptr;
-        // This is an interruptible signal. Now, read the
-        // event ID and directly communicate with the driver
-        // about that event notification.
-        ConstVPtr<uint32_t> event_val(event_addr, tc);
-        signal_event = *event_val;
-
-        DPRINTF(GPUCommandProc,
-                "Calling signal wakeup event on "
-                "signal event value %d\n",
-                signal_event);
-
-        if (!FullSystem) {
-            signal_wakeup = true;
-        }
-    }
-
-    auto cb = new DmaVirtCallback<uint64_t>(
-        [=](const uint64_t &dma_buffer) {
-            if (FullSystem && mailbox_present) {
-                auto mailbox_cb = new DmaVirtCallback<uint64_t>(
-                    [=](const uint64_t &) { function(dma_buffer); },
-                    static_cast<uint64_t>(signal_event));
-                dmaWriteVirtForVMID(signal_slot_addr, sizeof(uint64_t),
-                                    mailbox_cb, &mailbox_cb->dmaBuffer, vmid);
+    // The queue signal belongs to the dispatch VM, just like the MQD.
+    const Addr value_addr = getHsaSignalValueAddr(signal_handle);
+    auto writeSignal = [=](const amd_signal_t &signal) {
+        const Addr mailbox = signal.event_mailbox_ptr;
+        const uint32_t event = signal.event_id;
+        auto written = [=](const uint64_t &value) {
+            if (mailbox && FullSystem) {
+                auto cb = new DmaVirtCallback<uint64_t>(
+                    [=](const uint64_t &) { function(value); }, event);
+                dmaWriteVirtForVMID(mailbox, sizeof(cb->dmaBuffer), cb,
+                                    &cb->dmaBuffer, vmid);
                 return;
             }
-            if (signal_wakeup) {
-                signalWakeupEvent(signal_event);
+            if (mailbox) {
+                signalWakeupEvent(event);
             }
-            function(dma_buffer);
-        },
-        signal_value);
+            function(value);
+        };
+        auto cb = new DmaVirtCallback<uint64_t>(written, signal_value);
+        dmaWriteVirtForVMID(value_addr, sizeof(cb->dmaBuffer), cb,
+                            &cb->dmaBuffer, vmid);
+    };
 
-    dmaWriteVirtForVMID(value_addr, sizeof(uint64_t), cb, &cb->dmaBuffer,
-                        vmid);
+    auto cb = new DmaVirtCallback<amd_signal_t>(writeSignal, {});
+    dmaReadVirtForVMID(signal_handle, sizeof(cb->dmaBuffer), cb,
+                       &cb->dmaBuffer, vmid);
 }
 
 void
