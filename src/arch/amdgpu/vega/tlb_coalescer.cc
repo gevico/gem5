@@ -158,7 +158,6 @@ VegaTLBCoalescer::updatePhysAddresses(PacketPtr pkt)
     VegaISA::VegaTlbEntry tlb_entry =
         *safe_cast<VegaISA::VegaTlbEntry *>(sender_state->tlbEntry);
     Addr first_entry_vaddr = tlb_entry.vaddr;
-    Addr first_entry_paddr = tlb_entry.paddr;
     int page_size = tlb_entry.size();
 
     potentialPagesize.insert(page_size);
@@ -212,25 +211,13 @@ VegaTLBCoalescer::updatePhysAddresses(PacketPtr pkt)
          * page offsets.
          */
         if (i) {
-            Addr paddr = first_entry_paddr
-                       + (local_pkt->req->getVaddr() & (page_size - 1));
-            local_pkt->req->setPaddr(paddr);
+            local_pkt->req->setPaddr(tlb_entry.translate(local_pkt_vaddr));
 
             if (uncacheable)
                 local_pkt->req->setFlags(Request::UNCACHEABLE);
 
-            // update senderState->tlbEntry, so we can insert
-            // the correct TLBEentry in the TLBs above.
-
-            //auto p = sender_state->tc->getProcessPtr();
-            if (sender_state->tlbEntry == NULL) {
-                // not set by lower(l2) coalescer
-                sender_state->tlbEntry =
-                    new VegaISA::VegaTlbEntry(1 /* VMID TODO */,
-                                              first_entry_vaddr,
-                                              first_entry_paddr,
-                                              tlb_entry.logBytes,
-                                              tlb_entry.pte);
+            if (!sender_state->tlbEntry) {
+                sender_state->tlbEntry = new VegaISA::VegaTlbEntry(tlb_entry);
             }
 
             // update the hitLevel for all uncoalesced reqs

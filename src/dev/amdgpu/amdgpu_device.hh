@@ -176,15 +176,9 @@ class AMDGPUDevice : public PciEndpoint
     /* Device information */
     GfxVersion gfx_version = GfxVersion::gfx900;
     const int gpuId;
-    Addr vramSize;
+    Addr vramSize = 0;
 
-    /**
-     * Multi-GPU VRAM address offset.
-     * Each GPU's VRAM occupies a distinct region in the global address
-     * space: [gpuId * vramSize, (gpuId+1) * vramSize).  Device-level
-     * code uses local offsets [0, vramSize); this offset is added when
-     * creating requests that enter the Ruby memory hierarchy.
-     */
+    // Base of the device's configured VRAM range in Ruby.
     Addr vramAddrOffset = 0;
 
   protected:

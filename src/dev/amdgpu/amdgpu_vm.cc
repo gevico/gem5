@@ -419,18 +419,6 @@ AMDGPUVM::invalidateTLBs()
 }
 
 void
-AMDGPUVM::setupWalkerCosim()
-{
-    DPRINTF(AMDGPUDevice,
-            "setupWalkerCosim: %d TLBs registered, vramShmemPtr=%p "
-            "vramShmemSize=%#lx\n",
-            gpu_tlbs.size(), vramShmemPtr, vramShmemSize);
-    for (auto &tlb : gpu_tlbs) {
-        tlb->getWalker()->setGpuVM(this);
-    }
-}
-
-void
 AMDGPUVM::serialize(CheckpointOut &cp) const
 {
     for (unsigned i = 0; i < mmhubRegisters.size(); ++i) {
@@ -751,32 +739,17 @@ AMDGPUVM::MMHUBTranslationGen::translate(Range &range) const
 void
 AMDGPUVM::UserTranslationGen::translate(Range &range) const
 {
-    // Get base address of the page table for this vmid
-    Addr base = vm->getPageTableBase(vmid);
-    Addr start = vm->getPageTableStart(vmid);
-    DPRINTF(AMDGPUDevice, "User tl base %#lx start %#lx walker %p\n",
-            base, start, walker);
-
-    bool system_bit;
-    unsigned logBytes;
-    Addr paddr = range.vaddr;
-    Fault fault = walker->startFunctional(base, paddr, logBytes,
-                                          BaseMMU::Mode::Read, system_bit);
-    if (fault != NoFault) {
-        fatal("User translation fault");
-    }
-
-    // GPU page size is variable. Use logBytes to determine size.
-    const Addr page_size = 1 << logBytes;
+    const auto entry = walker->startFunctional(vmid, range.vaddr);
+    const Addr page_size = entry.size();
     Addr next = roundUp(range.vaddr, page_size);
     if (next == range.vaddr) {
         // We don't know the size of the next page, use default.
         next += AMDGPU_USER_PAGE_SIZE;
     }
 
-    // If we are not in system/host memory, change the address to the MMHUB
-    // aperture. This is mapped to the same backing memory as device memory.
-    if (!system_bit) {
+    // MMHUB takes a local VRAM address and routes it to Ruby later.
+    Addr paddr = entry.rawPageBase() + (range.vaddr & (page_size - 1));
+    if (!entry.pte.s) {
         paddr += vm->getMMHUBBase();
         assert(vm->inMMHUB(paddr));
     }

@@ -36,6 +36,7 @@
 
 #include "base/chunk_generator.hh"
 #include "debug/AMDGPUMem.hh"
+#include "mem/port_proxy.hh"
 #include "params/AMDGPUMemoryManager.hh"
 #include "sim/system.hh"
 
@@ -47,6 +48,21 @@ AMDGPUMemoryManager::AMDGPUMemoryManager(const AMDGPUMemoryManagerParams &p)
       cacheLineSize(p.cache_line_size),
       _requestorId(p.system->getRequestorId(this))
 {
+}
+
+void
+AMDGPUMemoryManager::functionalFill(Addr addr, uint8_t value, size_t size)
+{
+    // Route functional packets through the GPU Ruby network so cached
+    // copies and in-flight data are updated along with the backing store.
+    PortProxy proxy(
+        [this](PacketPtr pkt) {
+            pkt->req->requestorId(_requestorId);
+            pkt->req->setGPUFuncAccess(true);
+            _gpuMemPort.sendFunctional(pkt);
+        },
+        cacheLineSize);
+    proxy.memsetBlob(addr, value, size);
 }
 
 void

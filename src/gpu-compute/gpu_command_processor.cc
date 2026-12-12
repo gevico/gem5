@@ -268,24 +268,20 @@ GPUCommandProcessor::submitDispatchPkt(void *raw_pkt, uint32_t queue_id,
          * a device page needs to be read from device memory. Check what type
          * it is here.
          */
-        bool is_system_page = true;
-        Addr phys_addr = disp_pkt->kernel_object;
-
         uint16_t vmid = hsaPacketProc().getQueueDesc(queue_id)->vmid;
-        unsigned tmp_bytes;
-        walker->startFunctional(gpuDevice->getVM().getPageTableBase(vmid),
-                                phys_addr, tmp_bytes, BaseMMU::Mode::Read,
-                                is_system_page);
+        const Addr va = disp_pkt->kernel_object;
+        const auto entry = walker->startFunctional(vmid, va);
 
-        DPRINTF(GPUCommandProc, "kernel_object vaddr %#lx paddr %#lx size %d"
-                " s:%d\n", disp_pkt->kernel_object, phys_addr,
-                sizeof(AMDKernelCode), is_system_page);
+        DPRINTF(GPUCommandProc,
+                "kernel_object vaddr %#lx paddr %#lx size %d"
+                " s:%d\n",
+                va, entry.translate(va), sizeof(AMDKernelCode), entry.pte.s);
 
         /**
          * System objects use DMA device. Device objects need to use device
          * memory.
          */
-        if (is_system_page) {
+        if (entry.pte.s) {
             DPRINTF(GPUCommandProc,
                     "sending system DMA read for kernel_object\n");
 
@@ -315,16 +311,13 @@ GPUCommandProcessor::submitDispatchPkt(void *raw_pkt, uint32_t queue_id,
             ChunkGenerator gen(disp_pkt->kernel_object, sizeof(AMDKernelCode),
                                akc_alignment_granularity);
             for (; !gen.done(); gen.next()) {
-                Addr chunk_addr = gen.addr();
-                unsigned dummy;
-                walker->startFunctional(
-                    gpuDevice->getVM().getPageTableBase(vmid), chunk_addr,
-                    dummy, BaseMMU::Mode::Read, is_system_page);
+                const auto chunk = walker->startFunctional(vmid, gen.addr());
+                const Addr chunk_addr = chunk.translate(gen.addr());
 
                 Request::Flags flags = Request::PHYSICAL;
-                RequestPtr request = std::make_shared<Request>(chunk_addr,
-                    akc_alignment_granularity, flags,
-                    walker->getDevRequestor());
+                RequestPtr request = std::make_shared<Request>(
+                    chunk_addr, akc_alignment_granularity, flags,
+                    gpuDevice->vramRequestorId());
                 PacketPtr readPkt = new Packet(request, MemCmd::ReadReq);
                 readPkt->dataStatic((uint8_t *)akc + gen.complete());
                 // If the request spans two device memories, the device memory
@@ -400,25 +393,14 @@ GPUCommandProcessor::dispatchKernelObject(AMDKernelCode *akc, void *raw_pkt,
         Addr remaining = task->kernargSize();
 
         while (remaining > 0) {
-            Addr pa = va;
-            bool system = true;
-            unsigned log_bytes = 0;
-            // Use the queue VMID for kernarg translations so dispatch metadata
-            // follows the same address space as the AQL queue.
-            Fault fault = walker->startFunctional(
-                gpuDevice->getVM().getPageTableBase(vmid), pa, log_bytes,
-                BaseMMU::Mode::Read, system);
-
-            fatal_if(fault != NoFault,
-                     "Failed to translate kernarg range %#x size %#x\n", va,
-                     remaining);
-
-            const Addr page_size = Addr(1) << log_bytes;
+            const auto entry = walker->startFunctional(vmid, va);
+            const Addr page_size = entry.size();
             const Addr page_offset = va & (page_size - 1);
             const Addr chunk_size =
                 std::min(remaining, page_size - page_offset);
 
-            task->addKernargPhysRange(pa, chunk_size, system);
+            task->addKernargPhysRange(entry.translate(va), chunk_size,
+                                      entry.pte.s);
             va += chunk_size;
             remaining -= chunk_size;
         }
@@ -686,63 +668,32 @@ GPUCommandProcessor::updateHsaSignal(Addr signal_handle, uint64_t signal_value,
                                      uint16_t vmid,
                                      HsaSignalCallbackFunction function)
 {
-    // The signal value is aligned 8 bytes from
-    // the actual handle in the runtime
-    Addr value_addr = getHsaSignalValueAddr(signal_handle);
-    Addr mailbox_addr = getHsaSignalMailboxAddr(signal_handle);
-    Addr event_addr = getHsaSignalEventAddr(signal_handle);
-    DPRINTF(GPUCommandProc, "Triggering completion signal: %x!\n", value_addr);
-
-    auto tc = system()->threads[0];
-    ConstVPtr<uint64_t> mailbox_ptr(mailbox_addr, tc);
-    bool mailbox_present = false;
-    Addr signal_slot_addr = 0;
-    bool signal_wakeup = false;
-    uint32_t signal_event = 0;
-
-    // Notifying an event with its mailbox pointer is
-    // not supported in the current implementation. Just use
-    // mailbox pointer to distinguish between interruptible
-    // and default signal. Interruptible signal will have
-    // a valid mailbox pointer.
-    if (*mailbox_ptr != 0) {
-        mailbox_present = true;
-        signal_slot_addr = *mailbox_ptr;
-        // This is an interruptible signal. Now, read the
-        // event ID and directly communicate with the driver
-        // about that event notification.
-        ConstVPtr<uint32_t> event_val(event_addr, tc);
-        signal_event = *event_val;
-
-        DPRINTF(GPUCommandProc,
-                "Calling signal wakeup event on "
-                "signal event value %d\n",
-                signal_event);
-
-        if (!FullSystem) {
-            signal_wakeup = true;
-        }
-    }
-
-    auto cb = new DmaVirtCallback<uint64_t>(
-        [=](const uint64_t &dma_buffer) {
-            if (FullSystem && mailbox_present) {
-                auto mailbox_cb = new DmaVirtCallback<uint64_t>(
-                    [=](const uint64_t &) { function(dma_buffer); },
-                    static_cast<uint64_t>(signal_event));
-                dmaWriteVirtForVMID(signal_slot_addr, sizeof(uint64_t),
-                                    mailbox_cb, &mailbox_cb->dmaBuffer, vmid);
+    // The queue signal belongs to the dispatch VM, just like the MQD.
+    const Addr value_addr = getHsaSignalValueAddr(signal_handle);
+    auto writeSignal = [=](const amd_signal_t &signal) {
+        const Addr mailbox = signal.event_mailbox_ptr;
+        const uint32_t event = signal.event_id;
+        auto written = [=](const uint64_t &value) {
+            if (mailbox && FullSystem) {
+                auto cb = new DmaVirtCallback<uint64_t>(
+                    [=](const uint64_t &) { function(value); }, event);
+                dmaWriteVirtForVMID(mailbox, sizeof(cb->dmaBuffer), cb,
+                                    &cb->dmaBuffer, vmid);
                 return;
             }
-            if (signal_wakeup) {
-                signalWakeupEvent(signal_event);
+            if (mailbox) {
+                signalWakeupEvent(event);
             }
-            function(dma_buffer);
-        },
-        signal_value);
+            function(value);
+        };
+        auto cb = new DmaVirtCallback<uint64_t>(written, signal_value);
+        dmaWriteVirtForVMID(value_addr, sizeof(cb->dmaBuffer), cb,
+                            &cb->dmaBuffer, vmid);
+    };
 
-    dmaWriteVirtForVMID(value_addr, sizeof(uint64_t), cb, &cb->dmaBuffer,
-                        vmid);
+    auto cb = new DmaVirtCallback<amd_signal_t>(writeSignal, {});
+    dmaReadVirtForVMID(signal_handle, sizeof(cb->dmaBuffer), cb,
+                       &cb->dmaBuffer, vmid);
 }
 
 void
@@ -908,23 +859,17 @@ GPUCommandProcessor::readPreload(AMDKernelCode *akc, HSAQueueEntry *task)
      * a device page needs to be read from device memory. Check what type
      * it is here.
      */
-    bool is_system_page = true;
-    Addr phys_addr = preload_addr;
-
     uint16_t vmid = task->vmid();
-    unsigned tmp_bytes;
-    walker->startFunctional(gpuDevice->getVM().getPageTableBase(vmid),
-                            phys_addr, tmp_bytes, BaseMMU::Mode::Read,
-                            is_system_page);
+    const auto entry = walker->startFunctional(vmid, preload_addr);
 
     DPRINTF(GPUCommandProc, "Kernarg preload data is in %s memory\n",
-            is_system_page ? "host" : "device");
+            entry.pte.s ? "host" : "device");
 
     /**
      * System objects use DMA device. Device objects need to use device
      * memory.
      */
-    if (is_system_page) {
+    if (entry.pte.s) {
         // Unclear if this is even possible as the point of kernarg preload
         // is to avoid loads from host memory by explicitly placing them in
         // device memory. It is not difficult to implement so issue a warning
@@ -952,15 +897,12 @@ GPUCommandProcessor::readPreload(AMDKernelCode *akc, HSAQueueEntry *task)
             ComputeUnit::SQCPort::SenderState::DISPATCH_PRELOAD_ARG;
 
         for (; !gen.done(); gen.next()) {
-            Addr chunk_addr = gen.addr();
-            unsigned dummy;
-            walker->startFunctional(
-                gpuDevice->getVM().getPageTableBase(vmid), chunk_addr,
-                dummy, BaseMMU::Mode::Read, is_system_page);
+            const auto chunk = walker->startFunctional(vmid, gen.addr());
+            const Addr chunk_addr = chunk.translate(gen.addr());
 
             Request::Flags flags = Request::PHYSICAL;
             RequestPtr request = std::make_shared<Request>(
-                chunk_addr, gen.size(), flags, walker->getDevRequestor());
+                chunk_addr, gen.size(), flags, gpuDevice->vramRequestorId());
 
             PacketPtr readPkt = new Packet(request, MemCmd::ReadReq);
             readPkt->dataStatic((uint8_t *)task->preloadArgs()
@@ -1133,7 +1075,7 @@ void
 GPUCommandProcessor::setGPUDevice(AMDGPUDevice *gpu_device)
 {
     gpuDevice = gpu_device;
-    walker->setDevRequestor(gpuDevice->vramRequestorId());
+    walker->setGPUDevice(gpuDevice);
 }
 
 void

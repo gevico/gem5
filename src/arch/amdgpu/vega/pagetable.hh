@@ -78,7 +78,7 @@ struct VegaTlbEntry : public Serializable
 {
     uint16_t vmid;
 
-    // The base of the physical page.
+    // Page base for memory requests, including the Ruby VRAM offset.
     Addr paddr;
 
     // The beginning of the virtual page this entry maps.
@@ -86,7 +86,19 @@ struct VegaTlbEntry : public Serializable
     // The size of the page this represents, in address bits.
     unsigned logBytes;
 
+    // Preserve the guest PTE for consumers of device-local addresses.
     PageTableEntry pte;
+
+    Addr
+    rawPageBase() const
+    {
+        return pte.ppn << PageShift;
+    }
+    Addr
+    translate(Addr va) const
+    {
+        return paddr + (va & (size() - 1));
+    }
 
     // Read permission is always available, assuming it isn't blocked by
     // other mechanisms.

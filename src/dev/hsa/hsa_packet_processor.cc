@@ -99,7 +99,7 @@ HSAPacketProcessor::setGPUDevice(AMDGPUDevice *gpu_device)
     gpuDevice = gpu_device;
 
     assert(walker);
-    walker->setDevRequestor(gpuDevice->vramRequestorId());
+    walker->setGPUDevice(gpuDevice);
 }
 
 void

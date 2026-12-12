@@ -34,6 +34,7 @@
 #include <memory>
 
 #include "arch/amdgpu/vega/faults.hh"
+#include "dev/amdgpu/amdgpu_device.hh"
 #include "dev/amdgpu/amdgpu_vm.hh"
 #include "mem/abstract_mem.hh"
 #include "mem/packet_access.hh"
@@ -43,36 +44,45 @@ namespace gem5
 namespace VegaISA
 {
 
+// The shared mapping already starts at this GPU's VRAM. Page table
+// addresses may be framebuffer addresses or device-local byte offsets.
+bool
+Walker::readSharedPte(PacketPtr pkt) const
+{
+    auto &vm = gpuDevice->getVM();
+    if (!vm.vramShmemPtr) {
+        return false;
+    }
+
+    Addr offset = pkt->getAddr();
+    const Addr base = vm.getFBBase();
+    if (offset >= base) {
+        offset -= base;
+    }
+    if (offset >= vm.vramShmemSize ||
+        pkt->getSize() > vm.vramShmemSize - offset) {
+        return false;
+    }
+
+    memcpy(pkt->getPtr<uint8_t>(), vm.vramShmemPtr + offset, pkt->getSize());
+    return true;
+}
+
 /*
  * Functional/atomic mode methods
  */
-Fault
-Walker::startFunctional(Addr base, Addr &addr, unsigned &logBytes,
-                        BaseMMU::Mode mode, bool &isSystem)
+VegaTlbEntry
+Walker::startFunctional(uint16_t vmid, Addr vaddr, BaseMMU::Mode mode)
 {
-    PageTableEntry pte;
-    Addr vaddr = addr;
-    Fault fault = startFunctional(base, vaddr, pte, logBytes, mode);
-    isSystem = pte.s;
-    addr = ((pte.ppn << PageShift) + (vaddr & mask(logBytes)));
-
-    return fault;
+    funcState.initState(mode, vmid, vaddr, true);
+    Fault fault = funcState.startFunctional(vaddr);
+    fatal_if(fault != NoFault, "GPU translation fault at %#lx (VMID %u)",
+             vaddr, vmid);
+    return funcState.entry;
 }
 
 Fault
-Walker::startFunctional(Addr base, Addr vaddr, PageTableEntry &pte,
-                        unsigned &logBytes, BaseMMU::Mode mode)
-{
-    DPRINTF(GPUPTWalker, "Vega walker walker: %p funcState: %p "
-            "funcState->walker %p\n",
-            this, &funcState, funcState.getWalker());
-    funcState.initState(mode, base, vaddr, true);
-    return funcState.startFunctional(base, vaddr, pte, logBytes);
-}
-
-Fault
-Walker::WalkerState::startFunctional(Addr base, Addr vaddr,
-                                     PageTableEntry &pte, unsigned &logBytes)
+Walker::WalkerState::startFunctional(Addr vaddr)
 {
     Fault fault = NoFault;
     DPRINTF(GPUPTWalker, "Vega walker starting with addr: %#lx "
@@ -85,32 +95,7 @@ Walker::WalkerState::startFunctional(Addr base, Addr vaddr,
         DPRINTF(GPUPTWalker, "Sending functional read to %#lx\n",
                 read->getAddr());
 
-        bool readFromShmem = false;
-        if (walker->gpuVM && walker->gpuVM->vramShmemPtr) {
-            Addr addr = read->getAddr();
-            Addr fbBase = walker->gpuVM->getFBBase();
-            Addr sz = read->getSize();
-            Addr shmemSize = walker->gpuVM->vramShmemSize;
-            Addr offset = (Addr)-1;
-
-            if (fbBase > 0 && addr >= fbBase &&
-                (addr - fbBase + sz) <= shmemSize) {
-                offset = addr - fbBase;
-            } else if (addr + sz <= shmemSize) {
-                offset = addr;
-            }
-
-            if (offset != (Addr)-1) {
-                memcpy(read->getPtr<uint8_t>(),
-                       walker->gpuVM->vramShmemPtr + offset, sz);
-                readFromShmem = true;
-                DPRINTF(GPUPTWalker,
-                        "Cosim: read PTE from shmem "
-                        "addr=%#lx offset=%#lx data=%#lx\n",
-                        addr, offset, read->getLE<uint64_t>());
-            }
-        }
-        if (!readFromShmem) {
+        if (!walker->readSharedPte(read)) {
             auto devmem = walker->system->getDeviceMemory(read);
             assert(devmem);
             devmem->access(read);
@@ -122,9 +107,6 @@ Walker::WalkerState::startFunctional(Addr base, Addr vaddr,
         state = nextState;
     } while (read);
 
-    logBytes = entry.logBytes;
-    pte = entry.pte;
-
     return fault;
 }
 
@@ -132,14 +114,15 @@ Walker::WalkerState::startFunctional(Addr base, Addr vaddr,
  * Timing mode methods
  */
 void
-Walker::startTiming(PacketPtr pkt, Addr base, Addr vaddr, BaseMMU::Mode mode)
+Walker::startTiming(PacketPtr pkt, uint16_t vmid, BaseMMU::Mode mode)
 {
+    const Addr vaddr = pkt->req->getVaddr();
     DPRINTF(GPUPTWalker, "Vega walker starting with addr: %#lx "
             "logical: %#lx\n", vaddr, vaddr >> PageShift);
 
     WalkerState *newState = new WalkerState(this, pkt);
 
-    newState->initState(mode, base, vaddr);
+    newState->initState(mode, vmid, vaddr);
     currStates.push_back(newState);
     DPRINTF(GPUPTWalker, "There are %ld walker states\n", currStates.size());
 
@@ -147,7 +130,7 @@ Walker::startTiming(PacketPtr pkt, Addr base, Addr vaddr, BaseMMU::Mode mode)
 }
 
 void
-Walker::WalkerState::initState(BaseMMU::Mode _mode, Addr baseAddr, Addr vaddr,
+Walker::WalkerState::initState(BaseMMU::Mode _mode, uint16_t vmid, Addr vaddr,
                                bool is_functional)
 {
     DPRINTF(GPUPTWalker, "Walker::WalkerState::initState\n");
@@ -161,7 +144,10 @@ Walker::WalkerState::initState(BaseMMU::Mode _mode, Addr baseAddr, Addr vaddr,
     enableNX = true;
     dataSize = 8; // 64-bit PDEs / PTEs
     nextState = PDE2;
+    blockFragmentSize = 0;
+    entry.vmid = vmid;
 
+    Addr baseAddr = walker->gpuDevice->getVM().getPageTableBase(vmid);
     DPRINTF(GPUPTWalker, "Setup walk with base %#lx\n", baseAddr);
 
     // First level in Vega is PDE2. Calculate the address for that PDE using
@@ -178,7 +164,7 @@ Walker::WalkerState::initState(BaseMMU::Mode _mode, Addr baseAddr, Addr vaddr,
     Request::Flags flags = Request::PHYSICAL;
 
     RequestPtr request = std::make_shared<Request>(
-        pde2Addr, dataSize, flags, walker->deviceRequestorId);
+        pde2Addr, dataSize, flags, walker->gpuDevice->vramRequestorId());
 
     read = new Packet(request, MemCmd::ReadReq);
     read->allocate();
@@ -220,13 +206,6 @@ Walker::WalkerState::startWalk()
                 entry.pte = 0;
                 entry.pte.r = 1;
                 entry.pte.w = 1;
-            } else {
-                // Set physical page address in entry
-                entry.paddr = entry.pte.ppn << PageShift;
-                entry.paddr += entry.vaddr & mask(entry.logBytes);
-
-                // Insert to TLB
-                walker->tlb->insert(entry.vaddr, entry);
             }
 
             // Send translation return event
@@ -249,6 +228,14 @@ Walker::WalkerState::stepWalk()
     walkStateMachine(pte, nextRead, doEndWalk, fault);
 
     if (doEndWalk) {
+        // Both functional and timing walks publish the same routed page.
+        if (fault == NoFault) {
+            entry.paddr = entry.rawPageBase();
+            if (!entry.pte.s) {
+                entry.paddr =
+                    walker->gpuDevice->localToGlobalVRAM(entry.paddr);
+            }
+        }
         DPRINTF(GPUPTWalker, "ending walk\n");
         endWalk();
     } else {
@@ -257,8 +244,9 @@ Walker::WalkerState::stepWalk()
         //If we didn't return, we're setting up another read.
         Request::Flags flags = oldRead->req->getFlags();
         flags.set(Request::UNCACHEABLE, uncacheable);
-        RequestPtr request = std::make_shared<Request>(
-            nextRead, oldRead->getSize(), flags, walker->deviceRequestorId);
+        RequestPtr request =
+            std::make_shared<Request>(nextRead, oldRead->getSize(), flags,
+                                      walker->gpuDevice->vramRequestorId());
 
         read = new Packet(request, MemCmd::ReadReq);
         read->allocate();
@@ -436,39 +424,9 @@ bool Walker::sendTiming(WalkerState* sending_walker, PacketPtr pkt)
         return true;
     }
 
-    // Cosim: read PTE from shared VRAM if address is in VRAM range.
-    // Page table addresses may be either:
-    //   1. MC addresses (>= fbBase): offset = addr - fbBase
-    //   2. Raw VRAM byte offsets (< fbBase but < vramShmemSize)
-    if (gpuVM && gpuVM->vramShmemPtr) {
-        Addr addr = pkt->getAddr();
-        Addr fbBase = gpuVM->getFBBase();
-        Addr shmemSize = gpuVM->vramShmemSize;
-        Addr offset = (Addr)-1;
-
-        if (fbBase > 0 && addr >= fbBase && (addr - fbBase + 8) <= shmemSize) {
-            offset = addr - fbBase;
-        } else if (addr + 8 <= shmemSize) {
-            offset = addr;
-        }
-
-        if (offset != (Addr)-1) {
-            uint64_t data;
-            memcpy(&data, gpuVM->vramShmemPtr + offset, sizeof(data));
-            pkt->setLE<uint64_t>(data);
-            DPRINTF(GPUPTWalker,
-                    "Cosim: timing read PTE from shmem "
-                    "addr=%#lx offset=%#lx data=%#lx\n",
-                    addr, offset, data);
-            if (enable_pwc && pwc.findEntry(addr) == nullptr) {
-                pwc.insert(addr, data);
-            }
-            recvTimingResp(pkt);
-            return true;
-        }
-        warn_once("Cosim walker: addr %#lx not in VRAM shmem "
-                  "(fbBase=%#lx shmemSize=%#lx)",
-                  addr, fbBase, shmemSize);
+    if (readSharedPte(pkt)) {
+        recvTimingResp(pkt);
+        return true;
     }
 
     if (port.sendTimingReq(pkt)) {

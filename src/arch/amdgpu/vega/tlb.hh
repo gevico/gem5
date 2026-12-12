@@ -99,7 +99,6 @@ class GpuTLB : public ClockedObject
     void dumpAll();
     VegaTlbEntry *lookup(Addr va, bool update_lru=true);
 
-    Walker *getWalker();
     void invalidateAll();
     void demapPage(Addr va, uint64_t asn);
 
@@ -109,6 +108,8 @@ class GpuTLB : public ClockedObject
                                  bool update_lru=true);
     Walker *walker;
     AMDGPUDevice *gpuDevice;
+    // Compute requests currently use the first user VM context.
+    static constexpr uint16_t UserVmid = 1;
 
     int getSet(Addr va, unsigned int page_shift);
 
